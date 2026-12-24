@@ -603,10 +603,68 @@ async function regCall(path, method, body, token, stats) {
             : `注册服务暂时不可用，请稍后重试（已尝试 ${attempts} 次）`);
 }
 
+/** WireGuard reserved 兜底值：旧 KV 记录没有 reserved / client_id 缺失或非法时使用。 */
+const WG_RESERVED_FALLBACK = [0, 0, 0];
+
+/**
+ * 解析注册响应里的 `config.client_id`（Base64 文本）为 WireGuard 的 reserved 三字节。
+ *
+ * Cloudflare 客户端就是把 client_id 解码成 3 字节后填进 WireGuard 配置的 `reserved` 字段，
+ * 因此这里只接受「解码后正好 3 字节」的 Base64；其它形状一律视为缺失。
+ *
+ * @param {unknown} clientId 注册响应里的 config.client_id
+ * @returns {number[]|null} 形如 [b0, b1, b2]；缺失/非法时返回 null
+ */
+function parseWgReserved(clientId) {
+    if (typeof clientId !== "string") return null;
+    const raw = clientId.trim();
+    if (!raw) return null;
+    try {
+        const bytes = ub64(raw);
+        if (bytes.length !== 3) return null;
+        return [bytes[0], bytes[1], bytes[2]];
+    } catch {
+        return null;                       // 非法 Base64：按缺失处理
+    }
+}
+
+/**
+ * 校验 reserved 是否合法（正好 3 个 0-255 整数）。
+ * @param {unknown} value 候选值（KV 记录里的 dev.reserved）
+ * @returns {number[]|null} 合法时返回新的三元数组（元素统一为数字）；非法返回 null
+ */
+function normalizeWgReserved(value) {
+    if (!Array.isArray(value) || value.length !== 3) return null;
+    const out = [];
+    for (const item of value) {
+        const n = typeof item === "number" ? item : Number(item);
+        if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+        out.push(n);
+    }
+    return out;
+}
+
+/**
+ * 取一个 WireGuard 设备的 reserved，兼容旧 KV 记录（无 reserved 字段）。
+ *
+ * 优先级：dev.reserved（已校验）→ dev.clientId（Base64 解码 3 字节）→ 兜底 [0, 0, 0]。
+ * 本函数永不抛错，坏记录只会退化成兜底值，保证订阅生成不受影响。
+ *
+ * @param {object|null|undefined} dev AmneziaWG 设备记录（KV warp:wg:v1）
+ * @returns {number[]} 形如 [b0, b1, b2] 的三元数组
+ */
+function wgReserved(dev) {
+    if (!dev || typeof dev !== "object") return [...WG_RESERVED_FALLBACK];
+    return normalizeWgReserved(dev.reserved)
+        || parseWgReserved(dev.clientId)
+        || [...WG_RESERVED_FALLBACK];
+}
+
 /** AWG 用：只做第一步，保持 tunnel_type=wireguard。 */
 async function registerWireguard(stats) {
     const kp = newWgKeyPair();
     const j = await regCall("/reg", "POST", 第一步请求体(kp.publicKey), null, stats);
+    const clientId = (j.config && typeof j.config.client_id === "string") ? j.config.client_id : "";
     const dev = {
         privateKey: kp.privateKey,
         publicKey: kp.publicKey,
@@ -616,6 +674,9 @@ async function registerWireguard(stats) {
             && j.config.interface.addresses.v4) || "172.16.0.2",
         addressV6: (j.config && j.config.interface && j.config.interface.addresses
             && j.config.interface.addresses.v6) || "",
+        // WireGuard reserved（3 字节）：来自注册响应的 config.client_id，缺失/非法时兜底 0,0,0
+        reserved: parseWgReserved(clientId) || [...WG_RESERVED_FALLBACK],
+        clientId,                          // 保留原值（Base64），供排查与旧记录同构回退
         deviceId: j.id,
         token: j.token,
         warpEnabled: !!j.warp_enabled,
@@ -2010,6 +2071,8 @@ function awgObfsOption(dev, endpoint) {
 /**
  * 生成一个 AmneziaWG（wireguard + amnezia-wg-option）节点。
  *
+ * peer 下输出 `reserved: [b0, b1, b2]`（取自设备记录，见 wgReserved；旧记录兜底 0, 0, 0）。
+ *
  * @param {object} dev AmneziaWG 设备记录（KV warp:wg:v1，含 privateKey）
  * @param {string|{ip?: string, port?: number|string}|null} [endpoint]
  *        连接端点：字符串 "ip" 或 "ip:port"，或对象 {ip, port}。
@@ -2023,6 +2086,8 @@ function GetAmneziaWG(dev, endpoint, name = PROTOCOL_AWG) {
     const target = parseEndpoint(endpoint, fallback.port, fallback);
     const v6 = CFG.enableIpv6 && dev.addressV6 ? `\n    ipv6: ${withMask(dev.addressV6, "/128")}` : "";
     const allowed = v6 ? "['0.0.0.0/0', '::/0']" : "['0.0.0.0/0']";
+    // reserved 是每个设备各自的 3 字节（来自注册响应 client_id），旧记录兜底 0, 0, 0
+    const reserved = wgReserved(dev).join(", ");
     return `
   - name: ${JSON.stringify(String(name))}
     type: wireguard
@@ -2032,6 +2097,7 @@ function GetAmneziaWG(dev, endpoint, name = PROTOCOL_AWG) {
       - server: ${yamlEndpointHost(target.ip)}
         port: ${target.port}
         public-key: "${dev.serverPublicKey || WG_SERVER_PUBLIC_KEY}"
+        reserved: [${reserved}]
         allowed-ips: ${allowed}
         persistent-keepalive: 25
     amnezia-wg-option: ${awgObfsOption(dev, target)}
@@ -2071,7 +2137,7 @@ function masqueNode(dev, endpoint, name, network) {
     ip: ${withMask(dev.addressV4, "/32")}
     congestion-controller: bbr
     ip-stack:
-      mode: gvisor
+      mode: auto
     handshake-timeout: 5
     mtu: ${CFG.mtu}
     udp: true
@@ -2275,8 +2341,6 @@ function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpo
 const SR_TUNNEL_IP = "172.16.0.2";
 /** Shadowrocket 链接固定字段：保活秒数（对应 YAML persistent-keepalive）。 */
 const SR_KEEPALIVE = 25;
-/** Shadowrocket 链接固定字段：reserved（源配置未写时真机导出自动带 0,0,0）。 */
-const SR_RESERVED = "0,0,0";
 /** Shadowrocket 链接固定字段：拥塞控制算法（对应 YAML congestion-controller: bbr）。 */
 const SR_CONGESTION = "bbr";
 /** 小火箭自动附加的节点标记（真机导出为 CDN）。 */
@@ -2319,7 +2383,8 @@ function srHostPort(endpoint) {
  * 生成一条 AmneziaWG 的 Shadowrocket 导入链接（wg://）。
  *
  * 字段来源：publicKey = 服务端公钥（dev.serverPublicKey 或内置兜底），privateKey = 本机私钥，
- * ip 固定 172.16.0.2（不带 /32），mtu/dns 取 CFG，keepalive 25、udp=1、reserved=0,0,0、
+ * ip 固定 172.16.0.2（不带 /32），mtu/dns 取 CFG，keepalive 25、udp=1、
+ * reserved 取设备记录（wgReserved，旧记录兜底 0,0,0）、
  * obfs=amneziawg、flag=CDN。obfsParam 为 awgObfsFields 产物序列化后的 JSON 再 URL 编码，
  * 所有值都是字符串（h1..h4 单值写 "1".."4"，i1 原样保留）。
  *
@@ -2360,7 +2425,7 @@ function shadowrocketWgLink(dev, endpoint, name) {
         `dns=${encodeSrValue(CFG.dns.join(","))}`,
         `keepalive=${SR_KEEPALIVE}`,
         "udp=1",
-        `reserved=${SR_RESERVED}`,
+        `reserved=${wgReserved(dev).join(",")}`,
         "obfs=amneziawg",
         `obfsParam=${obfsParam}`,
         `flag=${SR_FLAG}`,
@@ -2910,7 +2975,7 @@ function isValidVpnGateNode(node) {
  * 把一个落地节点渲染成 mihomo YAML 列表项（首字符为 "\n"，整体缩进 2 空格）。
  * 字段顺序固定：name / type / server / port / proto / dev / [cipher] / [data-ciphers] / [auth] /
  * ca / cert / key / [tls-*] / [key-direction] / [comp-lzo] / ping / ping-restart /
- * handshake-timeout / udp / dialer-proxy。
+ * handshake-timeout / udp / remote-dns-resolve / dns / dialer-proxy。
  * 字符串值统一 JSON.stringify（双引号 + 转义，PEM 换行保留为 \n 转义）；可选字段缺省则省略。
  * @param {object} node 落地节点（需含 name / host / port / ca / cert / key）
  * @returns {string} YAML 列表项文本
@@ -2962,6 +3027,8 @@ function renderVpnGateProxy(node) {
     lines.push(`    ping-restart: ${pingRestart}`);
     lines.push(`    handshake-timeout: ${VPNGATE_HANDSHAKE_TIMEOUT}`);
     lines.push("    udp: true");
+    lines.push("    remote-dns-resolve: true");
+    lines.push(`    dns: [ ${CFG.dns.join(", ")} ]`);
     lines.push(`    dialer-proxy: ${JSON.stringify(VPNGATE_DIALER_PROXY)}`);
     return `\n${lines.join("\n")}`;
 }

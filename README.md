@@ -240,6 +240,7 @@ AmneziaWG 额外含一个不带端口的 `engage.cloudflareclient.com` 条目（
 `__LANDING_PROXIES__`（落地分组的成员，渲染为 `["🚀 节点选择"]` 或 `["🚀 节点选择", "JP住宅-1", ...]`），
 **按行替换、注释行不动**；渲染完还会自检一遍，若仍有 `__XXX__` 残留会直接报错。
 MASQUE 节点的 `sni` 从内置的域名池随机取（`随机SNI域名()`），所以每次拉订阅拿到的 `sni` 会不一样，属正常现象。
+MASQUE 节点的 `ip-stack.mode` 统一输出 `auto`，不再硬编码 `gvisor`，因此没有 `with_gvisor` 构建标签的 mihomo 内核也能加载整份配置。
 
 AmneziaWG 节点的 `amnezia-wg-option` 不写死全局值：`jc`（4–6）、`jmin`（10–50）、`jmax`（`jmin+20`–100）
 与 `i1`（伪装 DNS A 应答；域名池为 Cloudflare 托管且国内可访问的站点，如 cloudflare / ifanr / made-in-china /
@@ -377,6 +378,13 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
    在 Concord 修复前请用 mihomo 内核客户端（Clash Verge Rev / Clash Party / FlClash ≤ 0.9.5）。
    另外内核最低版本要求为 **v1.19.25**（`type: openvpn` 自该版本引入，低版本会拒绝整份配置），
    建议 **≥ v1.19.29**。
+10. **MASQUE 节点的 `ip-stack.mode` 统一输出 `auto`（不再硬编码 `gvisor`）**，不依赖 `with_gvisor` 构建标签，精简内核也能加载整份配置。
+    `auto` 的实际落点随 mihomo 版本变化：**v1.19.30–v1.19.31** 的出站 `ip-stack.mode: auto` 在带 `with_gvisor`
+    构建时仍走 gVisor、否则走 MIPS，**v1.19.32 起**固定走 MIPS。`ip-stack` 字段自 **v1.19.30** 引入，没有 `with_gvisor` 的第三方 / 精简内核
+    需要 ≥ v1.19.30 才能解析该字段，建议 **≥ v1.19.33**（MIPS 栈修复更完整；MIPS 单条 TCP 大文件下载卡死问题
+    #3325 已在 2026-12-17 关闭，v1.19.33 起内置修复后的 mipstack）。
+    模板默认 `tun.enable: false`，不受影响；手动开启 TUN 时 `tun.stack: mixed` 仍要求带 `with_gvisor` 的构建，
+    需要时可把 `tun.stack` 改为 `system` 或 `mips`。
 
 </details>
 
